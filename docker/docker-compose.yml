@@ -155,6 +155,7 @@ services:
       retries: 5
 
   spark-master:
+    image: cryptowatch-spark:local
     build:
       context: ..
       dockerfile: docker/Dockerfile.spark
@@ -174,9 +175,8 @@ services:
       start_period: 15s
 
   spark-worker:
-    build:
-      context: ..
-      dockerfile: docker/Dockerfile.spark
+    image: cryptowatch-spark:local
+    pull_policy: never
     container_name: crypto_spark_worker
     depends_on:
       spark-master:
@@ -187,9 +187,8 @@ services:
     networks:
       - crypto-network
   spark-submit:
-    build:
-      context: ..
-      dockerfile: docker/Dockerfile.spark
+    image: cryptowatch-spark:local
+    pull_policy: never
     container_name: crypto_spark_submit
     depends_on:
       spark-master:
@@ -226,9 +225,8 @@ services:
       - crypto-network
 
   batch-init:
-    build:
-      context: ..
-      dockerfile: docker/Dockerfile.spark
+    image: cryptowatch-spark:local
+    pull_policy: never
     container_name: crypto_batch_init
     depends_on:
       spark-master:
@@ -266,9 +264,8 @@ services:
     restart: "no"
 
   batch-micro:
-    build:
-      context: ..
-      dockerfile: docker/Dockerfile.spark
+    image: cryptowatch-spark:local
+    pull_policy: never
     container_name: crypto_batch_micro
     depends_on:
       spark-master:
