@@ -213,6 +213,7 @@ function MarketStats({ data: marketData }) {
 export default function Home() {
   const [marketData, setMarketData] = useState([]);
   const [isLoading, setIsLoading] = useState(true);
+  const [marketStatus, setMarketStatus] = useState('loading');
   const [searchQuery, setSearchQuery] = useState('');
   const [minimumPrice, setMinimumPrice] = useState(null);
   const [maximumPrice, setMaximumPrice] = useState(null);
@@ -273,31 +274,35 @@ export default function Home() {
     });
   }, []);
 
-  // ── Initial market data ───────────────────────────────────────────────────
   useEffect(() => {
-    fetch(`${API_BASE_URL}/api/market-summary`)
-      .then(response => response.json())
-      .then(latestMarketData => {
-        setMarketData(latestMarketData);
-        setIsLoading(false);
-        evaluatePriceAlerts(latestMarketData);
-      })
-      .catch(() => setIsLoading(false));
-  }, [evaluatePriceAlerts]);
+    let active = true;
+    let timer;
+    const controller = new AbortController();
+    async function refresh() {
+      try {
+        const response = await fetch(`${API_BASE_URL}/api/market-summary`, { signal: controller.signal });
+        const rows = response.ok ? await response.json() : null;
+        if (!Array.isArray(rows)) throw new Error('Invalid market response');
+        if (!active) return;
+        setMarketData(rows);
+        setMarketStatus(rows.length ? 'available' : 'empty');
+        evaluatePriceAlerts(rows);
+      } catch {
+        if (active) setMarketStatus('error');
+      } finally {
+        if (active) {
+          setIsLoading(false);
+          timer = setTimeout(refresh, 10000);
+        }
+      }
+    }
 
-  // ── Market polling and price-alert evaluation ─────────────────────────────
-  useEffect(() => {
-    const marketPollingIntervalId = setInterval(() => {
-      fetch(`${API_BASE_URL}/api/market-summary`)
-        .then(response => response.json())
-        .then(latestMarketData => {
-          setMarketData(latestMarketData);
-          evaluatePriceAlerts(latestMarketData);
-        })
-        .catch(() => {});
-    }, 10000);
-
-    return () => clearInterval(marketPollingIntervalId);
+    refresh();
+    return () => {
+      active = false;
+      controller.abort();
+      clearTimeout(timer);
+    };
   }, [evaluatePriceAlerts]);
 
   const filteredMarketData = useMemo(
@@ -398,7 +403,7 @@ export default function Home() {
       ),
     },
     {
-      title: 'Giá (USD)',
+      title: 'Giá (USDT)',
       dataIndex: 'current_price',
       key: 'price',
       align: 'right',
@@ -410,7 +415,7 @@ export default function Home() {
       ),
     },
     {
-      title: 'Biến động',
+      title: 'Biến động 2h',
       dataIndex: 'price_change_percentage_24h',
       key: 'change',
       align: 'right',
@@ -466,9 +471,9 @@ export default function Home() {
         </div>
         <div className="header-right">
           <HeaderClock />
-          <div className="home-live-badge">
+          <div className="home-live-badge" data-status={marketStatus} role="status">
             <span className="home-live-dot" />
-            Live Data
+            {{ loading: 'Đang kết nối', available: 'Đã nhận dữ liệu', empty: 'Chưa có giao dịch', error: 'API chưa phản hồi' }[marketStatus]}
           </div>
         </div>
       </header>
@@ -520,6 +525,7 @@ export default function Home() {
           dataSource={filteredMarketData}
           rowKey="id"
           loading={isLoading}
+          scroll={{ x: 540 }}
           pagination={{
             pageSize: 10,
             showSizeChanger: false,
@@ -529,7 +535,7 @@ export default function Home() {
             onClick: () => navigate(`/coin/${record.symbol}`),
             style: { cursor: 'pointer' },
           })}
-          locale={{ emptyText: 'Không tìm thấy coin nào.' }}
+          locale={{ emptyText: marketStatus === 'error' ? 'Không tải được bảng giá.' : marketStatus === 'empty' ? 'Chưa có giao dịch trong khoảng truy vấn.' : 'Không tìm thấy cặp phù hợp.' }}
         />
       </div>
 
@@ -616,7 +622,7 @@ export default function Home() {
 
       <footer className="home-footer">
         <Text type="secondary" style={{ fontSize: 12 }}>
-          Dữ liệu giá từ Binance · Batch Layer cập nhật mỗi 10 phút · Speed Layer real-time
+          Binance Spot · Giá định giá bằng USDT
         </Text>
       </footer>
     </div>

@@ -98,6 +98,87 @@ function CustomTooltip({ active, payload, label }) {
   );
 }
 
+function CandleSummary({ symbol }) {
+  const [result, setResult] = useState(null);
+
+  useEffect(() => {
+    const controller = new AbortController();
+    let timer;
+    async function refresh() {
+      try {
+        const response = await fetch(
+          `${API_BASE_URL}/api/ohlcv/${encodeURIComponent(symbol)}?minutes=15`,
+          { signal: controller.signal },
+        );
+        if (!response.ok) throw new Error('OHLCV unavailable');
+        const { candles } = await response.json();
+        if (!controller.signal.aborted) {
+          setResult({
+            speed: candles.findLast(candle => candle.source === 'speed'),
+            batch: candles.findLast(candle => candle.source === 'batch'),
+          });
+        }
+      } catch {
+        if (!controller.signal.aborted) setResult({ error: true });
+      } finally {
+        if (!controller.signal.aborted) timer = setTimeout(refresh, 10000);
+      }
+    }
+    refresh();
+    return () => {
+      controller.abort();
+      clearTimeout(timer);
+    };
+  }, [symbol]);
+
+  return (
+    <section className="candle-summary" aria-label="Nến OHLCV một phút">
+      <h2>Nến OHLCV 1 phút</h2>
+      <div className="candle-grid">
+        {[
+          ['speed', 'Speed Layer', 'Nến tạm'],
+          ['batch', 'Batch Layer', 'Nến đã tính lại'],
+        ].map(([source, title, subtitle]) => {
+          const candle = result?.[source];
+          return (
+            <article className="candle-card" data-source={source} key={source}>
+              <header>
+                <h3>{title}</h3>
+                <span>{subtitle}</span>
+              </header>
+              {candle ? (
+                <>
+                  <time dateTime={candle.window_start}>
+                    {new Date(candle.window_start).toLocaleTimeString('vi-VN', {
+                      hour: '2-digit', minute: '2-digit', timeZone: 'Asia/Ho_Chi_Minh',
+                    })} ICT · {new Intl.NumberFormat('vi-VN').format(candle.trade_count)} giao dịch
+                  </time>
+                  <dl>
+                    {[
+                      ['Mở', 'open'], ['Cao', 'high'], ['Thấp', 'low'],
+                      ['Đóng', 'close'], ['Khối lượng', 'volume'],
+                    ].map(([label, field]) => (
+                      <div key={field}>
+                        <dt>{label}</dt>
+                        <dd>{field === 'volume'
+                          ? Number(candle.volume).toLocaleString('vi-VN', { maximumFractionDigits: 6 })
+                          : formatPrice(candle[field])}</dd>
+                      </div>
+                    ))}
+                  </dl>
+                </>
+              ) : (
+                <p>{result?.error ? 'API OHLCV chưa phản hồi.'
+                  : result ? 'Chưa có nến trong 15 phút gần nhất.' : 'Đang lấy dữ liệu…'}</p>
+              )}
+            </article>
+          );
+        })}
+      </div>
+    </section>
+  );
+}
+
 // ── CoinDetail Component ──────────────────────────────────────────────────────
 export default function CoinDetail() {
   const { symbol: routeSymbol } = useParams();
@@ -484,10 +565,12 @@ export default function CoinDetail() {
         </div>
       </div>
 
+      <CandleSummary key={selectedSymbol} symbol={selectedSymbol} />
+
       {/* ── Footer ── */}
       <footer className="detail-footer">
         <Text type="secondary">
-          {selectedSymbol} · Dữ liệu từ InfluxDB · Batch Layer cập nhật mỗi 10 phút
+          {selectedSymbol} · Binance Spot
         </Text>
       </footer>
     </div>

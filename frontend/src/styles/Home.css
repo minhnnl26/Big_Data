@@ -557,3 +557,23 @@
   border-top: 1px solid rgba(255,255,255,0.05);
   color: #4b5563;
 }
+.home-live-badge:not([data-status="available"]) {
+  color: #f4bc62;
+  border-color: #665235;
+  background: #292319;
+}
+
+.home-live-badge:not([data-status="available"]) .home-live-dot {
+  background: currentColor;
+  animation: none;
+}
+
+.table-section .ant-table-thead > tr > th { color: #a5b3c7 !important; }
+.home-page .brand-subtitle, .home-page .mstat-label { color: #a5b3c7; }
+
+@media (max-width: 540px) {
+  .home-header .header-clock { display: none; }
+  .home-header .brand-title { font-size: 19px; }
+  .home-header .brand-icon-wrap { width: 34px; height: 34px; }
+  .home-page .table-section { padding-inline: 16px; }
+}
