@@ -8,7 +8,10 @@ từ đầu topic → tính toán OHLCV, thống kê thị trường → ghi và
 import sys
 import os
 import argparse
+from datetime import datetime, timedelta, timezone
+from uuid import uuid4
 import psycopg2 # Yêu cầu cài đặt thêm: pip install psycopg2-binary
+from psycopg2 import sql
 
 from pyspark.sql import SparkSession
 from pyspark.sql import functions as F
@@ -18,11 +21,12 @@ from pyspark.sql.window import Window
 sys.path.append(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from config.settings import (
     KAFKA_BROKER, KAFKA_TOPIC_PRICES,
-    PG_URL, PG_USER, PG_PASSWORD, PG_DRIVER,
+    PG_URL, PG_USER, PG_PASSWORD, PG_DRIVER, PG_HOST, PG_PORT, PG_DB,
     # KHUYÊN DÙNG: Thêm 2 biến này vào settings.py của bạn
     # KAFKA_SASL_USER, KAFKA_SASL_PASSWORD 
 )
 from utils.schemas import BINANCE_SCHEMA
+from utils.market import ohlcv_aggregates, trade_order, valid_trades
 
 # # --- TẠM THỜI HARDCODE (Nếu bạn chưa thêm vào settings.py) ---
 # KAFKA_SASL_USER = "admin"       # Thay bằng user Kafka của bạn
@@ -42,6 +46,8 @@ MINIO_ENDPOINT = os.getenv("MINIO_ENDPOINT", "http://localhost:9000")
 builder = (
     SparkSession.builder
     .appName("Crypto_BatchLayer")
+    .config("spark.sql.session.timeZone", "UTC")
+    .config("spark.sql.shuffle.partitions", os.getenv("SPARK_BATCH_PARTITIONS", "8"))
     .config("spark.hadoop.fs.s3a.impl", "org.apache.hadoop.fs.s3a.S3AFileSystem")
     .config("spark.hadoop.fs.s3a.access.key", os.getenv("MINIO_ROOT_USER", "minioadmin"))
     .config("spark.hadoop.fs.s3a.secret.key", os.getenv("MINIO_ROOT_PASSWORD", "minioadmin123"))
@@ -85,68 +91,81 @@ kafka_options = {
 
 raw_df = spark.read.format("kafka").options(**kafka_options).load()
 
-parsed_df = (
+trades = valid_trades(
     raw_df.selectExpr("CAST(value AS STRING) as json_string", "timestamp as kafka_ts")
     .select(
         F.from_json(F.col("json_string"), BINANCE_SCHEMA).alias("data"),
         F.col("kafka_ts"),
     )
     .select("data.*", "kafka_ts")
-    .withColumn(
-        "event_time",
-        F.from_unixtime((F.col("timestamp") / 1000).cast("long")).cast("timestamp"),
-    )
-    .filter(F.col("symbol").isNotNull() & F.col("price").isNotNull())
 )
 
-print(f"   📦 Tổng records đọc được: {parsed_df.count()}")
-
+now = datetime.now(timezone.utc)
+cutoff = now - timedelta(minutes=args.offset_minutes)
 if args.mode == "micro":
-    from datetime import datetime, timedelta
-    cutoff = datetime.utcnow() - timedelta(minutes=args.offset_minutes)
+    # Read past the cutoff to find the beginning of any overlapping 4h bar
+    # and one earlier trade as evidence of coverage for that symbol.
+    trades = trades.filter(F.col("event_time") >= F.lit(cutoff - timedelta(hours=8)))
+trades = trades.filter(F.col("event_time") < F.lit(now))
+duplicate_order = Window.partitionBy("symbol", "trade_id").orderBy(
+    "event_time", "kafka_ts", "price", "volume", "timestamp", "ingest_time"
+)
+unique_trades = (
+    trades.filter(F.col("trade_id").isNotNull())
+    .withColumn("duplicate_rank", F.row_number().over(duplicate_order))
+    .filter(F.col("duplicate_rank") == 1)
+    .drop("duplicate_rank")
+    .unionByName(trades.filter(F.col("trade_id").isNull()))
+    .cache()
+)
+coverage = unique_trades.groupBy("symbol").agg(F.min("event_time").alias("first_trade"))
+parsed_df = unique_trades
+if args.mode == "micro":
     parsed_df = parsed_df.filter(F.col("event_time") >= F.lit(cutoff))
-    print(f"   ⏱  ️Micro-batch — giới hạn trong {args.offset_minutes} phút gần nhất")
+    print(f"Micro-batch lookback: {args.offset_minutes} minutes")
 
-parsed_df.cache()
+
+def closed_windows(df, minutes):
+    windows = df.withColumn("bar", F.window("event_time", f"{minutes} minutes"))
+    windows = (
+        windows.join(coverage, "symbol")
+        # Coverage bounds avoid knowingly partial first/last windows. They
+        # cannot prove that no trades were missed inside the observed range.
+        .filter((F.col("bar.start") >= F.col("first_trade")) & (F.col("bar.end") <= F.lit(now)))
+    )
+    if args.mode == "micro":
+        windows = windows.filter(F.col("bar.end") > F.lit(cutoff))
+    return windows
 
 # ════════════════════════════════════════════════════════════════════════════
 # 3. TÍNH TOÁN OHLCV (1-GIỜ VÀ 4-GIỜ CANDLES)
 # ════════════════════════════════════════════════════════════════════════════
 def compute_ohlcv(df, interval_minutes, interval_label):
-    window_ts = (F.col("event_time").cast("long") / (interval_minutes * 60)).cast("long") * (interval_minutes * 60)
     candles = (
-        df.withColumn("window_ts", F.from_unixtime(window_ts).cast("timestamp"))
-        .groupBy("symbol", "window_ts")
-        .agg(
-            F.first("price").alias("open"),
-            F.max("price").alias("high"),
-            F.min("price").alias("low"),
-            F.last("price").alias("close"),
-            F.sum("volume").alias("volume"),
-            F.count("*").alias("trade_count"),
-            F.avg("price").alias("avg_price"),
-        )
+        closed_windows(df, interval_minutes)
+        .groupBy("symbol", "bar")
+        .agg(*ohlcv_aggregates())
         .withColumn("interval", F.lit(interval_label))
-        .withColumn("open_time", F.col("window_ts"))
-        .withColumnRenamed("window_ts", "close_time")
+        .withColumn("open_time", F.col("bar.start"))
+        .withColumn("close_time", F.col("bar.end"))
         .withColumn("high_low_pct", F.round((F.col("high") - F.col("low")) / F.col("low") * 100, 4))
         .withColumn("close_change_pct", F.round((F.col("close") - F.col("open")) / F.col("open") * 100, 4))
-        .drop("window_ts")
+        .drop("bar")
         .orderBy("symbol", "open_time")
     )
     return candles
 
-ohlcv_1h  = compute_ohlcv(parsed_df, 60,   "1h")
-ohlcv_4h  = compute_ohlcv(parsed_df, 240,  "4h")
+ohlcv_1m = compute_ohlcv(unique_trades, 1, "1m")
+ohlcv_1h = compute_ohlcv(unique_trades, 60, "1h")
+ohlcv_4h = compute_ohlcv(unique_trades, 240, "4h")
 
 # ════════════════════════════════════════════════════════════════════════════
 # 4. THỐNG KÊ THỊ TRƯỜNG & SYMBOL PROFILES
 # ════════════════════════════════════════════════════════════════════════════
 def compute_market_stats(df, window_minutes, label):
-    window_ts = (F.col("event_time").cast("long") / (window_minutes * 60)).cast("long") * (window_minutes * 60)
     stats = (
-        df.withColumn("window_ts", F.from_unixtime(window_ts).cast("timestamp"))
-        .groupBy("symbol", "window_ts")
+        closed_windows(df, window_minutes)
+        .groupBy("symbol", "bar")
         .agg(
             F.sum(F.col("price") * F.col("volume")).alias("price_volume_sum"),
             F.sum("volume").alias("total_volume"),
@@ -158,22 +177,22 @@ def compute_market_stats(df, window_minutes, label):
         )
         .withColumn("vwap", F.round(F.col("price_volume_sum") / F.col("total_volume"), 4))
         .withColumn("volatility", F.round(F.col("price_stddev") / F.col("avg_price") * 100, 4))
-        .withColumn("window_start", F.col("window_ts"))
-        .withColumn("window_end", F.col("window_ts") + F.expr(f"INTERVAL {window_minutes} MINUTES"))
+        .withColumn("window_start", F.col("bar.start"))
+        .withColumn("window_end", F.col("bar.end"))
         .withColumn("window_label", F.lit(label))
-        .drop("window_ts", "price_volume_sum", "price_stddev")
+        .drop("bar", "price_volume_sum", "price_stddev")
         .orderBy("symbol", "window_start")
     )
     return stats
 
-stats_1h = compute_market_stats(parsed_df, 60, "1h")
-stats_4h = compute_market_stats(parsed_df, 240, "4h")
+stats_1h = compute_market_stats(unique_trades, 60, "1h")
+stats_4h = compute_market_stats(unique_trades, 240, "4h")
 
 symbol_profiles = (
     parsed_df
     .groupBy("symbol")
     .agg(
-        F.last("price").alias("last_price"),
+        F.max_by("price", trade_order()).alias("last_price"),
         F.sum("volume").alias("volume_total"),
         F.max("event_time").alias("latest_event_time"),
     )
@@ -193,56 +212,35 @@ pg_options = {
 }
 
 def upsert_to_pg(df, table_name, id_cols):
-    """Ghi DataFrame vào PostgreSQL bằng Staging Table + ON CONFLICT DO UPDATE"""
-    if df.count() == 0:
+    if df.isEmpty():
         return
-        
-    staging_table = f"{table_name}_staging"
-    
-    # 1. Ghi vào bảng tạm
-    df.write.format("jdbc").options(**pg_options, dbtable=staging_table).mode("overwrite").save()
-    
-    # 2. Xây dựng câu lệnh SQL động
+    staging_table = f"{table_name}_stage_{uuid4().hex[:12]}"
     columns = df.columns
-    cols_str = ", ".join(columns)
-    
-    # Tạo chuỗi SET cho phần UPDATE (bỏ qua các cột làm khóa)
-    update_cols = [col for col in columns if col not in id_cols]
-    update_str = ", ".join([f"{col} = EXCLUDED.{col}" for col in update_cols])
-    conflict_str = ", ".join(id_cols)
-    
-    upsert_query = f"""
-        INSERT INTO {table_name} ({cols_str})
-        SELECT {cols_str} FROM {staging_table}
-        ON CONFLICT ({conflict_str}) 
-        DO UPDATE SET {update_str};
-    """
-    
-    # 3. Thực thi SQL qua psycopg2
+    column_list = sql.SQL(", ").join(map(sql.Identifier, columns))
+    updates = sql.SQL(", ").join(
+        sql.SQL("{0} = EXCLUDED.{0}").format(sql.Identifier(column))
+        for column in columns if column not in id_cols
+    )
+    conn = psycopg2.connect(host=PG_HOST, port=PG_PORT, dbname=PG_DB,
+                            user=PG_USER, password=PG_PASSWORD)
     try:
-        # Lấy thông tin kết nối từ chuỗi JDBC
-        # Ví dụ url: jdbc:postgresql://localhost:5432/cryptodb
-        host_port_db = PG_URL.replace("jdbc:postgresql://", "").split("/")
-        host_port = host_port_db[0].split(":")
-        db_host = host_port[0]
-        db_port = host_port[1] if len(host_port) > 1 else "5432"
-        db_name = host_port_db[1]
-        
-        conn = psycopg2.connect(host=db_host, port=db_port, dbname=db_name, user=PG_USER, password=PG_PASSWORD)
-        conn.autocommit = True
-        cur = conn.cursor()
-        cur.execute(upsert_query)
-        
-        # Dọn dẹp bảng tạm
-        cur.execute(f"DROP TABLE IF EXISTS {staging_table};")
-        cur.close()
-        conn.close()
-        print(f"   ✅ Đã UPSERT thành công vào `{table_name}`")
-    except Exception as e:
-        print(f"   ❌ Lỗi khi Upsert vào {table_name}: {e}")
+        df.write.format("jdbc").options(**pg_options, dbtable=staging_table).save()
+        with conn, conn.cursor() as cursor:
+            cursor.execute(
+                sql.SQL("INSERT INTO {} ({}) SELECT {} FROM {} ON CONFLICT ({}) DO UPDATE SET {}")
+                .format(sql.Identifier(table_name), column_list, column_list,
+                        sql.Identifier(staging_table), sql.SQL(", ").join(map(sql.Identifier, id_cols)), updates)
+            )
+    finally:
+        try:
+            with conn, conn.cursor() as cursor:
+                cursor.execute(sql.SQL("DROP TABLE IF EXISTS {}").format(sql.Identifier(staging_table)))
+        finally:
+            conn.close()
 
 
 print("\n📤 Bắt đầu ghi vào PostgreSQL...")
+upsert_to_pg(ohlcv_1m,  "ohlcv_candles",  ["symbol", "interval", "open_time"])
 upsert_to_pg(ohlcv_1h,  "ohlcv_candles",  ["symbol", "interval", "open_time"])
 upsert_to_pg(ohlcv_4h,  "ohlcv_candles",  ["symbol", "interval", "open_time"])
 upsert_to_pg(stats_1h,  "market_stats",   ["symbol", "window_label", "window_start"])
@@ -255,12 +253,15 @@ upsert_to_pg(symbol_profiles, "symbol_profiles", ["symbol"])
 MINIO_PATH = "s3a://processed-data"
 
 def write_parquet(df, path_suffix):
+    if df.isEmpty():
+        return
     full_path = f"{MINIO_PATH}/{path_suffix}"
     df.write.format("parquet").mode("overwrite").option("path", full_path).save()
     print(f"   ✅ Đã ghi parquet vào {full_path}")
 
 print("\n📦 Bắt đầu ghi vào MinIO (Data Lake)...")
 write_parquet(parsed_df,        "raw/kafka_prices")
+write_parquet(ohlcv_1m,         "processed/ohlcv_1m")
 write_parquet(ohlcv_1h,         "processed/ohlcv_1h")
 write_parquet(ohlcv_4h,         "processed/ohlcv_4h")
 write_parquet(stats_1h,         "processed/market_stats_1h")

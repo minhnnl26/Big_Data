@@ -1,11 +1,12 @@
-from fastapi import FastAPI, WebSocket
+from fastapi import FastAPI, Query, WebSocket
 from fastapi.responses import JSONResponse
 from fastapi.middleware.cors import CORSMiddleware
 import asyncio
 import os
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 from zoneinfo import ZoneInfo
 from influxdb_client import InfluxDBClient
+import psycopg2
 try:
     from influxdb_client.client.warnings import MissingPivotFunction
 except (ImportError, ModuleNotFoundError):
@@ -81,6 +82,74 @@ def readiness_check():
             status_code=503,
             content={"status": "not_ready", "error": str(e)},
         )
+
+
+@app.get("/api/ohlcv/{symbol}")
+def get_ohlcv(
+    symbol: str,
+    minutes: int = Query(default=60, ge=1, le=1440),
+):
+    """Return provisional 1m candles, superseded by completed batch rows."""
+    symbol = symbol.upper()
+    candles = {}
+    unavailable = []
+    fields = ("open", "high", "low", "close", "volume", "trade_count")
+    try:
+        tables = query_api.query(
+            '''
+            from(bucket: params.bucket)
+              |> range(start: duration(v: params.lookback))
+              |> filter(fn: (r) => r._measurement == "ohlcv_1m" and r.symbol == params.symbol)
+              |> pivot(rowKey: ["_time"], columnKey: ["_field"], valueColumn: "_value")
+            ''',
+            org=INFLUX_ORG,
+            params={"bucket": INFLUX_BUCKET, "symbol": symbol, "lookback": f"-{minutes}m"},
+        )
+        for table in tables:
+            for record in table.records:
+                if any(record.values.get(field) is None for field in fields):
+                    continue
+                start = record.get_time().astimezone(timezone.utc)
+                candles[start] = {
+                    "symbol": symbol, "window_start": start.isoformat(), "source": "speed",
+                    **{field: record.values[field] for field in fields},
+                }
+    except Exception as exc:
+        unavailable.append("speed")
+        print(f"Unable to query provisional candles: {exc}")
+
+    try:
+        from contextlib import closing
+
+        with closing(psycopg2.connect(
+            host=os.getenv("PG_HOST", "localhost"), port=os.getenv("PG_PORT", "5432"),
+            dbname=os.getenv("PG_DB", "cryptodb"), user=os.getenv("PG_USER", "admin"),
+            password=os.getenv("PG_PASSWORD", "password123"), connect_timeout=3,
+        )) as conn, conn.cursor() as cursor:
+            cutoff = datetime.now(timezone.utc).replace(tzinfo=None) - timedelta(minutes=minutes)
+            cursor.execute(
+                """
+                SELECT open_time, open, high, low, close, volume, trade_count
+                FROM ohlcv_candles
+                WHERE symbol = %s AND interval = '1m' AND open_time >= %s
+                """,
+                (symbol, cutoff),
+            )
+            for start, *values in cursor:
+                start = start.replace(tzinfo=timezone.utc)
+                candles[start] = {
+                    "symbol": symbol, "window_start": start.isoformat(), "source": "batch",
+                    **dict(zip(fields, values)),
+                }
+    except Exception as exc:
+        unavailable.append("batch")
+        print(f"Unable to query batch candles: {exc}")
+
+    result = {"candles": [candles[start] for start in sorted(candles)], "unavailable": unavailable}
+    if len(unavailable) == 2:
+        return JSONResponse(status_code=503, content=result)
+    return result
+
 
 @app.get("/api/market-summary")
 def get_market_summary():

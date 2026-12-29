@@ -177,6 +177,20 @@ docker compose -f docker/docker-compose.yml run --rm batch-micro
 docker compose -f docker/docker-compose.yml run --rm batch-init
 ```
 
+#### Kiểm tra nến 1 phút trong demo
+
+- Docker Compose mặc định thu 20 cặp. Đặt `BINANCE_COINS` để chọn danh sách khác.
+- Crawler lưu trade hợp lệ theo prefix `raw-data/binance/` và sự kiện sai schema theo `raw-data/quarantine/`. Nhật ký báo khoảng trống ID theo symbol. Dữ liệu bị thiếu chưa được tải bù tự động.
+- Speed Layer giữ luồng trade `market_data` cho dashboard và ghi nến tạm vào measurement `ohlcv_1m`. Nến dùng thời điểm khớp lệnh, loại bản sao giống nhau trong cửa sổ và dùng watermark mặc định 2 phút (`TRADE_WATERMARK`).
+- Spark Batch tính lại nến 1m/1h/4h từ Kafka. Job bỏ những cửa sổ chưa đóng hoặc bắt đầu trước dữ liệu quan sát được. Chờ vài phút thu trade trước khi chạy `batch-micro` để có ít nhất một nến 1m đã đóng. Cần thu lâu hơn để có nến 1h/4h.
+- So sánh nhánh tạm và nhánh batch bằng API:
+
+  ```bash
+  curl -fsS 'http://localhost:8000/api/ohlcv/BTCUSDT?minutes=15'
+  ```
+
+  Trường `source` cho biết từng nến đến từ `speed` hay `batch`. Khi hai nhánh cùng có một cửa sổ, API trả bản batch.
+
 ## Chay Local De Dev
 
 Khoi dong ha tang bang Docker:

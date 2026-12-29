@@ -8,6 +8,7 @@ volumes:
   minio_data:
   kafka_data:
   influxdb_data:
+  spark_speed_state:
 
 services:
   kafka:
@@ -118,10 +119,11 @@ services:
       - POSTGRES_DB=cryptodb
     volumes:
       - postgres_data:/var/lib/postgresql/data
+      - ../spark_scripts/sql/init_batch_tables.sql:/docker-entrypoint-initdb.d/10-batch.sql:ro
     networks:
       - crypto-network
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U admin -d cryptodb"]
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U admin -d cryptodb"]
       interval: 5s
       timeout: 5s
       retries: 5
@@ -190,15 +192,23 @@ services:
         condition: service_healthy
       kafka:
         condition: service_healthy
+      kafka-init:
+        condition: service_completed_successfully
+      influxdb:
+        condition: service_healthy
+      spark-worker:
+        condition: service_started
     command: >
       /opt/spark/bin/spark-submit
       --master spark://spark-master:7077
+      --total-executor-cores 2
       --conf "spark.executorEnv.PYTHONPATH=/opt/project/spark_scripts"
       --conf "spark.executorEnv.KAFKA_BROKER=kafka:29092"
       --conf "spark.executorEnv.INFLUX_URL=http://influxdb:8086"
       /opt/project/spark_scripts/jobs/speed_layer_influx.py
     volumes:
       - ../:/opt/project
+      - spark_speed_state:/home/spark/.cryptowatch
     environment:
       - PYTHONPATH=/opt/project/spark_scripts
       - KAFKA_BROKER=kafka:29092
@@ -207,6 +217,7 @@ services:
       - INFLUX_TOKEN=super-secret-token-12345
       - INFLUX_ORG=crypto_org
       - INFLUX_BUCKET=crypto_prices
+      - SPEED_CHECKPOINT_DIR=/home/spark/.cryptowatch
     networks:
       - crypto-network
 
@@ -220,9 +231,16 @@ services:
         condition: service_healthy
       kafka:
         condition: service_healthy
+      kafka-init:
+        condition: service_completed_successfully
+      postgres:
+        condition: service_healthy
+      minio-init:
+        condition: service_completed_successfully
     command: >
       /opt/spark/bin/spark-submit
       --master spark://spark-master:7077
+      --total-executor-cores 2
       /opt/project/spark_scripts/jobs/batch_layer.py
       --mode batch
     volumes:
@@ -253,9 +271,16 @@ services:
         condition: service_healthy
       kafka:
         condition: service_healthy
+      kafka-init:
+        condition: service_completed_successfully
+      postgres:
+        condition: service_healthy
+      minio-init:
+        condition: service_completed_successfully
     command: >
       /opt/spark/bin/spark-submit
       --master spark://spark-master:7077
+      --total-executor-cores 2
       /opt/project/spark_scripts/jobs/batch_layer.py
       --mode micro
       --offset-minutes 120
@@ -282,8 +307,10 @@ services:
       context: ..
       dockerfile: docker/Dockerfile.crawler
     container_name: crypto_crawler
+    stop_grace_period: 45s
     environment:
       - KAFKA_BROKER=kafka:29092
+      - BINANCE_COINS=${BINANCE_COINS:-btcusdt,ethusdt,bnbusdt,solusdt,xrpusdt,adausdt,dogeusdt,trxusdt,linkusdt,avaxusdt,xlmusdt,suiusdt,tonusdt,hbarusdt,shibusdt,ltcusdt,dotusdt,bchusdt,uniusdt,nearusdt}
       - MINIO_ENDPOINT=http://minio:9000
       - MINIO_ROOT_USER=admin
       - MINIO_ROOT_PASSWORD=password123
@@ -292,6 +319,10 @@ services:
         condition: service_healthy
       minio:
         condition: service_healthy
+      minio-init:
+        condition: service_completed_successfully
+      kafka-init:
+        condition: service_completed_successfully
     networks:
       - crypto-network
     restart: unless-stopped
@@ -305,6 +336,10 @@ services:
       - "8000:8000"
     environment:
       - INFLUX_URL=http://influxdb:8086
+      - PG_HOST=postgres
+      - PG_DB=cryptodb
+      - PG_USER=admin
+      - PG_PASSWORD=password123
       - INFLUX_TOKEN=super-secret-token-12345
       - INFLUX_ORG=crypto_org
       - INFLUX_BUCKET=crypto_prices
