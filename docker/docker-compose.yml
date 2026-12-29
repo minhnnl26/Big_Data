@@ -354,6 +354,8 @@ services:
       - MINIO_MODEL_BUCKET=ml-models
       - MINIO_MODEL_KEY=lstm/model.pt
     depends_on:
+      postgres:
+        condition: service_healthy
       influxdb:
         condition: service_healthy
       minio:

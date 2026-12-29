@@ -97,13 +97,14 @@ def get_ohlcv(
     try:
         tables = query_api.query(
             '''
-            from(bucket: params.bucket)
-              |> range(start: duration(v: params.lookback))
-              |> filter(fn: (r) => r._measurement == "ohlcv_1m" and r.symbol == params.symbol)
+            from(bucket: candleBucket)
+              |> range(start: duration(v: candleLookback))
+              |> filter(fn: (r) => r._measurement == "ohlcv_1m" and r.symbol == candleSymbol)
               |> pivot(rowKey: ["_time"], columnKey: ["_field"], valueColumn: "_value")
             ''',
             org=INFLUX_ORG,
-            params={"bucket": INFLUX_BUCKET, "symbol": symbol, "lookback": f"-{minutes}m"},
+            params={"candleBucket": INFLUX_BUCKET, "candleSymbol": symbol,
+                    "candleLookback": f"-{minutes}m"},
         )
         for table in tables:
             for record in table.records:
